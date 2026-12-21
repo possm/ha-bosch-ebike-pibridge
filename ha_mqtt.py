@@ -60,6 +60,7 @@ class HaMqttPublisher:
     ) -> None:
         self._base = base_topic.rstrip("/")
         self._discovered: set[str] = set()
+        self._known_bikes: dict[str, str] = {}
         # Topic the broker watches for the bridge's own online/offline state.
         self._bridge_avail_topic = f"{self._base}/bridge/availability"
         self._bridge_discovered = False
@@ -71,6 +72,10 @@ class HaMqttPublisher:
         self._pairing_cb = None
         self._pairing_discovered = False
         self._pairing_last_state = "off"   # last published pairing-active state
+
+        # Per-bike bond reset buttons: command topic → bike_id (BLE address).
+        self._clear_bond_cb = None
+        self._clear_bond_topics: dict[str, str] = {}
 
         self._client = mqtt.Client(
             client_id="bosch-ebike-bridge",
@@ -99,6 +104,7 @@ class HaMqttPublisher:
         if rc == 0:
             log.info("MQTT connected")
             # Re-publish discovery for all known bikes after reconnect
+            # (connect_async often completes after run() calls publish_discovery).
             self._discovered.clear()
             self._bridge_discovered = False
             self._pairing_discovered = False
@@ -107,8 +113,12 @@ class HaMqttPublisher:
             self._client.publish(
                 self._bridge_avail_topic, "online", qos=1, retain=True
             )
-            # Re-subscribe to the pairing button command topic after (re)connect.
+            # Re-subscribe to the pairing button and per-bike clear-bond topics.
             self._client.subscribe(self._pairing_cmd_topic)
+            for topic in list(self._clear_bond_topics):
+                self._client.subscribe(topic)
+            for bike_id, bike_name in list(self._known_bikes.items()):
+                self.publish_discovery(bike_id, bike_name)
             # Re-publish pairing discovery + state if a callback was registered
             # (connect_async may complete after publish_pairing_discovery ran).
             if self._pairing_cb is not None:
@@ -130,6 +140,14 @@ class HaMqttPublisher:
                 self._pairing_cb()
             except Exception as exc:
                 log.error("Pairing callback failed: %s", exc)
+            return
+        bike_id = self._clear_bond_topics.get(msg.topic)
+        if bike_id is not None and self._clear_bond_cb is not None:
+            log.info("Clear bond button pressed via HA for %s", bike_id)
+            try:
+                self._clear_bond_cb(bike_id)
+            except Exception as exc:
+                log.error("Clear bond callback failed for %s: %s", bike_id, exc)
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -219,11 +237,16 @@ class HaMqttPublisher:
             self._pairing_state_topic, self._pairing_last_state, retain=True
         )
 
+    def set_clear_bond_callback(self, callback) -> None:
+        """Register callback(bike_id) invoked when a bike's Clear bond button is pressed."""
+        self._clear_bond_cb = callback
+
     def publish_discovery(self, bike_id: str, bike_name: str) -> None:
         """Publish HA MQTT discovery config for all entities of one bike.
 
         Idempotent – only publishes once per bike_id per session.
         """
+        self._known_bikes[bike_id] = bike_name
         if bike_id in self._discovered:
             return
         self._discovered.add(bike_id)
@@ -305,6 +328,26 @@ class HaMqttPublisher:
             self._client.publish(
                 f"homeassistant/binary_sensor/{unique_id}/config",
                 json.dumps(payload),
+                retain=True,
+            )
+
+        if self._clear_bond_cb is not None:
+            cmd_topic = f"{self._base}/{slug}/clear_bond/set"
+            self._clear_bond_topics[cmd_topic] = bike_id
+            self._client.subscribe(cmd_topic)
+            unique_id = f"bosch_ebike_{slug}_clear_bond"
+            self._client.publish(
+                f"homeassistant/button/{unique_id}/config",
+                json.dumps({
+                    "name": "Clear bond",
+                    "unique_id": unique_id,
+                    "command_topic": cmd_topic,
+                    "payload_press": "PRESS",
+                    "entity_category": "config",
+                    "icon": "mdi:link-off",
+                    "availability_topic": self._bridge_avail_topic,
+                    "device": device,
+                }),
                 retain=True,
             )
 

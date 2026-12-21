@@ -446,6 +446,22 @@ class EbikeBridge:
         self.start_pairing()
         return False  # run once
 
+    def _clear_bond_idle(self, bike_addr: str) -> bool:
+        """GLib idle wrapper so a per-bike Clear bond press runs on the loop."""
+        self.clear_bond(bike_addr)
+        return False  # run once
+
+    def clear_bond(self, bike_addr: str) -> None:
+        """Remove the stored BlueZ bond for one bike and resume advertising."""
+        addr = bike_addr.upper()
+        log.info("Manual bond clear requested for %s", addr)
+        self._remove_bond(addr)
+        if addr in self._bikes:
+            self._bikes[addr]["state"] = {}
+            self._bikes[addr]["char_path"] = None
+        self._mqtt.publish_availability(addr, False)
+        self._readvertise()
+
     def start_pairing(self) -> None:
         """Open the discoverable pairing window (HA button / boot)."""
         self._pairing_until = time.monotonic() + PAIRING_WINDOW_SEC
@@ -807,6 +823,12 @@ class EbikeBridge:
         self._adv = self._register_advertisement(adapter_path)
         GLib.timeout_add_seconds(PAIRING_WINDOW_SEC + 1, self._pairing_window_elapsed)
         GLib.timeout_add_seconds(ADV_WATCHDOG_INTERVAL_SEC, self._adv_watchdog)
+
+        # Register the per-bike Clear bond handler before publishing discovery
+        # so each bike's HA device gets a Clear bond configuration button.
+        self._mqtt.set_clear_bond_callback(
+            lambda addr: GLib.idle_add(self._clear_bond_idle, addr)
+        )
 
         # Publish discovery for every configured bike up front, so their HA
         # entities (incl. the corrected 'connected' sensor) register even while
