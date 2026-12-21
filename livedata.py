@@ -6,8 +6,26 @@ The on-wire format is proto3 with all payload fields as varints (wire type 0).
 Unknown fields are silently skipped per proto3 forward-compatibility rules.
 """
 from __future__ import annotations
+import logging
 import struct
 import time
+
+log = logging.getLogger(__name__)
+
+# Track undocumented (field_no, wire_type) pairs already logged in this process
+# so unknown LDI fields surface once per boot without spamming on every packet.
+_seen_unknown_fields: set[tuple[int, int]] = set()
+
+
+def _log_unknown_field(field_no: int, wire_type: int, value: int | None = None) -> None:
+    key = (field_no, wire_type)
+    if key in _seen_unknown_fields:
+        return
+    _seen_unknown_fields.add(key)
+    if wire_type == 0:
+        log.info("LDI: undocumented field %d (varint) = %d", field_no, value)
+    else:
+        log.info("LDI: undocumented field %d (wire type %d)", field_no, wire_type)
 
 
 class ChargeEstimator:
@@ -163,8 +181,9 @@ def decode_live_data(data: bytes) -> dict:
         field_no = tag >> 3
         wire_type = tag & 0x07
 
-        # Skip any non-varint field (forward-compat)
+        # Skip any non-varint field (forward-compat), logging it once per boot
         if wire_type != 0:
+            _log_unknown_field(field_no, wire_type)
             try:
                 if wire_type == 1:    # 64-bit fixed
                     pos += 8
@@ -211,5 +230,7 @@ def decode_live_data(data: bytes) -> dict:
             out["diagnosis_active"] = bool(v)
         elif field_no == 25:
             out["in_motion"] = not bool(v)          # wire = "bike_not_driving"
+        else:
+            _log_unknown_field(field_no, wire_type, v)
 
     return out
