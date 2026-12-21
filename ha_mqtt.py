@@ -60,6 +60,7 @@ class HaMqttPublisher:
     ) -> None:
         self._base = base_topic.rstrip("/")
         self._discovered: set[str] = set()
+        self._known_bikes: dict[str, str] = {}
         # Topic the broker watches for the bridge's own online/offline state.
         self._bridge_avail_topic = f"{self._base}/bridge/availability"
         self._bridge_discovered = False
@@ -103,6 +104,7 @@ class HaMqttPublisher:
         if rc == 0:
             log.info("MQTT connected")
             # Re-publish discovery for all known bikes after reconnect
+            # (connect_async often completes after run() calls publish_discovery).
             self._discovered.clear()
             self._bridge_discovered = False
             self._pairing_discovered = False
@@ -115,6 +117,8 @@ class HaMqttPublisher:
             self._client.subscribe(self._pairing_cmd_topic)
             for topic in list(self._clear_bond_topics):
                 self._client.subscribe(topic)
+            for bike_id, bike_name in list(self._known_bikes.items()):
+                self.publish_discovery(bike_id, bike_name)
             # Re-publish pairing discovery + state if a callback was registered
             # (connect_async may complete after publish_pairing_discovery ran).
             if self._pairing_cb is not None:
@@ -242,6 +246,7 @@ class HaMqttPublisher:
 
         Idempotent – only publishes once per bike_id per session.
         """
+        self._known_bikes[bike_id] = bike_name
         if bike_id in self._discovered:
             return
         self._discovered.add(bike_id)
