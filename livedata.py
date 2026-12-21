@@ -35,21 +35,24 @@ class ChargeEstimator:
         self._rate: float | None = None   # %/min, None = unknown
         self._last_soc: float | None = None
         self._last_ms: float | None = None
+        self._synced: bool = False        # True once _last_soc sits on a real 1% step edge
 
     def reset(self) -> None:
         """Clear the estimate — call on every charger plug/unplug."""
         self._rate = None
         self._last_soc = None
         self._last_ms = None
+        self._synced = False
 
     def update(self, soc: float | None, charging: bool) -> None:
-        """Feed one SoC sample. Updates the smoothed rate once per +1% gained.
+        """Feed one SoC sample. Measures the rate between real 1% step edges.
 
-        Guards against the bike reporting a sudden SoC "catch-up" jump in the
-        first reads after connecting (which would otherwise seed an absurdly
-        high rate): a 1% gain measured over too short a time, or implying a
-        physically implausible rate, advances the reference point but is NOT
-        used as a rate sample.
+        The first SoC reading after connect usually sits somewhere inside a 1%
+        step, so the first +1% gain only covers a fraction of a step. Instead
+        of feeding that biased rate into the EMA (upstream issue #94), the
+        first step only aligns the reference point to a step edge (_synced).
+        Rate measurement starts from the second step on, still guarded by
+        MIN_SAMPLE_MIN / MAX_RATE against connect-time catch-up jumps.
         """
         if not charging or soc is None:
             return
@@ -57,16 +60,27 @@ class ChargeEstimator:
         if self._last_soc is None:
             self._last_soc = soc
             self._last_ms = now
+            self._synced = False
             return
         dsoc = soc - self._last_soc
+        if dsoc <= -1.0:
+            # SoC dropped: re-anchor on the lower value so the stale higher
+            # reference doesn't cost a step.
+            self._last_soc = soc
+            self._last_ms = now
+            self._synced = False
+            return
         if dsoc >= 1.0:
-            dmin = (now - self._last_ms) / 60000.0
-            r = dsoc / dmin if dmin > 0 else 0.0
-            # Only accept physically plausible, long-enough samples.
-            if dmin >= self.MIN_SAMPLE_MIN and 0 < r <= self.MAX_RATE:
-                self._rate = r if self._rate is None else (
-                    self.EMA_NEW * r + (1 - self.EMA_NEW) * self._rate
-                )
+            if self._synced:
+                dmin = (now - self._last_ms) / 60000.0
+                r = dsoc / dmin if dmin > 0 else 0.0
+                # Only accept physically plausible, long-enough samples.
+                if dmin >= self.MIN_SAMPLE_MIN and 0 < r <= self.MAX_RATE:
+                    self._rate = r if self._rate is None else (
+                        self.EMA_NEW * r + (1 - self.EMA_NEW) * self._rate
+                    )
+            else:
+                self._synced = True
             # Always advance the reference point so the next sample is measured
             # from here (whether or not this one counted as a rate sample).
             self._last_soc = soc
