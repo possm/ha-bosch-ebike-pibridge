@@ -16,7 +16,7 @@ Runs directly on a Raspberry Pi. One Pi handles **two bikes simultaneously** usi
     </td>
     <td align="center" width="50%">
       <img src="docs/ha-sensors.png" alt="Home Assistant sensors" width="320"><br>
-      <sub><b>Home Assistant entities</b> — all 13 sensors auto-discovered via MQTT, ready for dashboards and automations.</sub>
+      <sub><b>Home Assistant entities</b> — all 16 per-bike entities auto-discovered via MQTT, ready for dashboards and automations.</sub>
     </td>
   </tr>
 </table>
@@ -37,7 +37,7 @@ eBike (BLE central)
 2. The eBike scans, finds the advertisement, connects and bonds (Just-Works LE Secure Connections)
 3. The Pi subscribes to GATT notifications on the Live Data characteristic (`eb21`)
 4. Each notification is decoded from protobuf and published as JSON to MQTT
-5. Home Assistant auto-discovers all 13 entities via MQTT discovery
+5. Home Assistant auto-discovers all 16 per-bike entities (plus 3 bridge controls) via MQTT discovery
 6. The web dashboard reads the same MQTT feed and displays live data in the browser
 
 > Protocol details based on [ha-bosch-ebike](https://github.com/Xunil99/ha-bosch-ebike) by Xunil99.
@@ -193,10 +193,12 @@ All 16 entities appear automatically under **Settings → Devices & Services →
 **When the bike is off or out of range**, all entities keep their last known values — speed, battery %, odometer, etc. remain visible in HA dashboards and automations. The **Connected** binary sensor is the explicit online/offline indicator. State values are published as retained MQTT messages so they survive HA and Pi reboots.
 
 The **Charge Time to 80% / 100%** sensors are estimates derived from the rising
-SoC while charging (rate measured live, with a slowdown factor for the CV phase
-above 85%). They read *unknown* until a reliable charging rate has built up, and
-whenever the bike isn't charging. The 80% figure is the more accurate of the two
-(the whole region up to 80% charges at a roughly constant rate).
+SoC while charging (rate measured live between full 1% step edges, with a
+slowdown factor for the CV phase above 85%). The first +1% rise aligns the
+reference point to a step boundary, so the estimates appear after the second
+step (typically 3 to 5 minutes) and read *unknown* whenever the bike isn't
+charging. The 80% figure is the more accurate of the two (the whole region up
+to 80% charges at a roughly constant rate).
 
 ### The Bosch eBike Bridge device
 
@@ -246,6 +248,8 @@ sudo journalctl -u bosch-ebike-dashboard -f
 sudo systemctl restart bosch-ebike-bridge bosch-ebike-dashboard
 ```
 
+Any undocumented Bosch LDI protobuf fields seen on your bike's firmware are logged once per boot at `INFO` level (`LDI: undocumented field ...`) in `journalctl -u bosch-ebike-bridge`, so new fields can be spotted without flooding the logs.
+
 ---
 
 ## Troubleshooting
@@ -254,7 +258,7 @@ sudo systemctl restart bosch-ebike-bridge bosch-ebike-dashboard
 |---|---|---|
 | `MQTT connect failed (rc=5)` | Wrong credentials | Check `config.yaml`; verify the user exists in the Mosquitto add-on config |
 | `org.bluez.Error.Failed` on start | Bluetooth soft-blocked by rfkill | `sudo rfkill unblock bluetooth` — the service does this automatically on the next restart |
-| Bike not found in Flow App scan | Bridge not advertising | Check `ActiveInstances: 1` via `sudo bluetoothctl show` |
+| Bike not found in Flow App scan | Bridge not advertising | Check `ActiveInstances: 1` via `sudo bluetoothctl show` (the built-in watchdog checks every 30 s and automatically restarts dropped advertising, plus cleanly re-arms every 5 min while idle) |
 | Bridge advertises but the bike never finds it | Bike out of BLE range of the bridge, or the kernel's default 1280 ms advertising interval is too slow for the bike's ~30 s accessory scan | Pair with the bike within a few metres of the bridge and check the adapter's antenna placement. Optionally set `MinAdvertisementInterval=0x00A0` / `MaxAdvertisementInterval=0x00F0` under `[LE]` in `/etc/bluetooth/main.conf` (0.625 ms units = 100–150 ms), then `sudo systemctl restart bluetooth bosch-ebike-bridge` |
 | Bridge shows as a MAC address, not its name, during pairing | BlueZ sends the name in the scan response, which the bike's passive scan ignores | Cosmetic — select it anyway; correct names appear in HA after bonding |
 | Second bike won't connect while first is connected | Older version, or advertising stopped after the first connect | Update to the latest version (re-advertises after each connection) |
