@@ -68,6 +68,19 @@ PAIRING_WINDOW_SEC = 5 * 60
 # can re-pair cleanly. See _on_disconnected() / _remove_bond().
 STALE_BOND_THRESHOLD = 3
 
+# Advertising watchdog & periodic re-arm (ported from upstream #59 / #79):
+#   • Every ADV_WATCHDOG_INTERVAL_SEC, verify our advertisement is still active
+#     in BlueZ whenever a bike slot is free; recover silently dropped adverts or
+#     failed RegisterAdvertisement calls after a short grace period so an
+#     in-flight connect/resolve handshake isn't interrupted.
+#   • Every ADV_REARM_INTERVAL_SEC while idle (no bike connected, outside a
+#     temporary pairing window), cleanly re-register the advertisement so a
+#     stale controller state doesn't prevent an overnight-sleeping bike from
+#     reconnecting.
+ADV_WATCHDOG_INTERVAL_SEC = 30
+ADV_RELEASE_GRACE_SEC     = 10
+ADV_REARM_INTERVAL_SEC    = 5 * 60
+
 
 # ── Pairing agent ─────────────────────────────────────────────────────────────
 
@@ -136,7 +149,7 @@ class LDIAdvertisement(dbus.service.Object):
     """
 
     def __init__(self, bus: dbus.SystemBus, local_name: str,
-                 pairing: bool = True) -> None:
+                 pairing: bool = True, on_release=None) -> None:
         dbus.service.Object.__init__(self, bus, ADV_PATH)
         self._local_name = local_name
         # pairing=True  → discoverable + LDI solicitation, so a Flow app can add
@@ -145,6 +158,7 @@ class LDIAdvertisement(dbus.service.Object):
         #                 discoverable, so other people's Flow apps don't see us.
         #                 A bonded bike still reconnects by bond/address.
         self._pairing = pairing
+        self._on_release = on_release
 
     def _props(self) -> dict:
         props = {
@@ -171,6 +185,8 @@ class LDIAdvertisement(dbus.service.Object):
     @dbus.service.method(LE_ADV_IFACE, in_signature="", out_signature="")
     def Release(self) -> None:
         log.info("Advertisement released by BlueZ")
+        if self._on_release is not None:
+            self._on_release()
 
 
 # ── Main bridge ───────────────────────────────────────────────────────────────
@@ -184,6 +200,13 @@ class EbikeBridge:
         # BLE advertisement handle + adapter path (set in run()).
         self._adv = None
         self._adapter_path = None
+        # Advertising state tracked across BlueZ callbacks and the watchdog.
+        # _adv_gen increments on every registration/unregistration so a late
+        # Release() from a previous advert object can't clobber the current one.
+        self._adv_gen: int = 0
+        self._adv_active: bool = False
+        self._adv_last_ok: float = 0.0
+        self._adv_released_at: float = 0.0
 
         # Pairing window: monotonic deadline (seconds) until which the bridge
         # advertises discoverable WITH the LDI solicitation, so a Flow app can
@@ -322,18 +345,101 @@ class EbikeBridge:
     def _register_advertisement(self, adapter_path: str) -> LDIAdvertisement:
         local_name = self._cfg.get("bridge_name", "HA eBike Bridge")
         pairing = self._pairing_open()
-        adv = LDIAdvertisement(self._bus, local_name, pairing=pairing)
+        self._adv_gen += 1
+        gen = self._adv_gen
+        self._adv_active = False
+
+        adv = LDIAdvertisement(
+            self._bus,
+            local_name,
+            pairing=pairing,
+            on_release=lambda g=gen: self._on_adv_released(g),
+        )
         mgr = dbus.Interface(
             self._bus.get_object(BLUEZ_SERVICE, adapter_path), LE_ADV_MGR_IFACE
         )
         mode = ("PAIRING: discoverable + solicitation" if pairing
                 else "private reconnect: no solicitation, not discoverable")
+
+        def _on_ok() -> None:
+            if gen == self._adv_gen:
+                self._adv_active = True
+                self._adv_last_ok = time.monotonic()
+            log.info("Advertising '%s' (%s)", local_name, mode)
+
+        def _on_err(e) -> None:
+            if gen == self._adv_gen:
+                self._adv_active = False
+                self._adv_released_at = 0.0
+            log.error("RegisterAdvertisement failed: %s", e)
+
         mgr.RegisterAdvertisement(
             ADV_PATH, {},
-            reply_handler=lambda: log.info("Advertising '%s' (%s)", local_name, mode),
-            error_handler=lambda e: log.error("RegisterAdvertisement failed: %s", e),
+            reply_handler=_on_ok,
+            error_handler=_on_err,
         )
         return adv
+
+    def _on_adv_released(self, gen: int) -> None:
+        if gen == self._adv_gen:
+            self._adv_active = False
+            self._adv_released_at = time.monotonic()
+
+    def _any_bike_connected(self) -> bool:
+        return any(bool(b.get("char_path")) for b in self._bikes.values())
+
+    def _bluez_active_instances(self) -> int | None:
+        """Query BlueZ's ActiveInstances counter, or None if unavailable."""
+        if not self._adapter_path:
+            return None
+        try:
+            props = dbus.Interface(
+                self._bus.get_object(BLUEZ_SERVICE, self._adapter_path),
+                PROPS_IFACE,
+            )
+            return int(props.Get(LE_ADV_MGR_IFACE, "ActiveInstances"))
+        except dbus.DBusException as exc:
+            log.debug("Could not read ActiveInstances: %s", exc)
+            return None
+
+    def _adv_watchdog(self) -> bool:
+        """Periodic check that BLE advertising is still alive when needed."""
+        if self._all_known_bikes_connected():
+            return True
+
+        now = time.monotonic()
+        active_instances = self._bluez_active_instances()
+        bluez_dropped = (active_instances is not None and active_instances == 0)
+
+        if not self._adv_active or bluez_dropped:
+            # Wait briefly after a BlueZ Release() so a bike that just connected
+            # can finish ServicesResolved (which calls _readvertise() itself).
+            if self._adv_released_at and (now - self._adv_released_at) < ADV_RELEASE_GRACE_SEC:
+                return True
+            log.warning(
+                "Advertising watchdog: expected to be advertising "
+                "(tracked=%s, bluez_instances=%s) — restarting",
+                self._adv_active, active_instances,
+            )
+            self._readvertise()
+            return True
+
+        # Periodic clean re-arm while idle (no bike connected, outside a
+        # temporary pairing window) to guard against stale controller state.
+        in_temp_pairing = self._privacy and self._pairing_open()
+        if (
+            not self._any_bike_connected()
+            and not in_temp_pairing
+            and self._adv_last_ok > 0.0
+            and (now - self._adv_last_ok) >= ADV_REARM_INTERVAL_SEC
+        ):
+            log.info(
+                "Advertising watchdog: periodic re-arm after %ds idle",
+                int(now - self._adv_last_ok),
+            )
+            self._readvertise()
+
+        return True
 
     def _start_pairing_idle(self) -> bool:
         """GLib idle wrapper so an MQTT-thread button press runs on the loop."""
@@ -381,6 +487,9 @@ class EbikeBridge:
 
     def _unregister_advertisement(self) -> None:
         """Tear down the current advert object, ignoring if already gone."""
+        self._adv_gen += 1
+        self._adv_active = False
+        self._adv_released_at = 0.0
         try:
             mgr = dbus.Interface(
                 self._bus.get_object(BLUEZ_SERVICE, self._adapter_path),
@@ -697,6 +806,7 @@ class EbikeBridge:
         self._pairing_until = time.monotonic() + PAIRING_WINDOW_SEC
         self._adv = self._register_advertisement(adapter_path)
         GLib.timeout_add_seconds(PAIRING_WINDOW_SEC + 1, self._pairing_window_elapsed)
+        GLib.timeout_add_seconds(ADV_WATCHDOG_INTERVAL_SEC, self._adv_watchdog)
 
         # Publish discovery for every configured bike up front, so their HA
         # entities (incl. the corrected 'connected' sensor) register even while
