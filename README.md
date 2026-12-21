@@ -165,7 +165,7 @@ Open **http://e-bike-bridge.local:8080** in any browser (phone, tablet, laptop).
 
 ## Entities in Home Assistant
 
-All 15 entities appear automatically under **Settings → Devices & Services → MQTT**:
+All 16 entities appear automatically under **Settings → Devices & Services → MQTT**:
 
 | Entity | Type | Unit |
 |---|---|---|
@@ -184,6 +184,11 @@ All 15 entities appear automatically under **Settings → Devices & Services →
 | Light Reserve | Binary sensor | — |
 | Diagnosis Active | Binary sensor | — |
 | In Motion | Binary sensor | — |
+| Clear bond | Button (config) | — |
+
+> **Note on `System Locked`:** this reflects the official Bosch LDI `system_locked` flag (protobuf field 21), **not** the consumer "eBike Lock" anti-theft feature. In practice it stays unlocked during normal operation and charging, because eBike Lock engages when the bike switches off (when the BLE connection is gone). This entity is therefore not suitable for checking whether the bike is parked and locked. (With Home Assistant's `lock` device class, `ON` means unlocked.)
+
+> **Note on `Clear bond`:** removes only that bike's stored Bluetooth bond on the Pi (disconnecting it if currently connected) so you can re-pair it without touching the other bike or logging in via SSH.
 
 **When the bike is off or out of range**, all entities keep their last known values — speed, battery %, odometer, etc. remain visible in HA dashboards and automations. The **Connected** binary sensor is the explicit online/offline indicator. State values are published as retained MQTT messages so they survive HA and Pi reboots.
 
