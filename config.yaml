@@ -39,3 +39,11 @@ bikes:
     name: "My eBike 1"
   - address: "AB:CD:EF:67:89:AB"   # ← replace with real address (or remove if only one bike)
     name: "My eBike 2"
+
+# Optional dashboard settings (defaults to 0.0.0.0:8080 without auth).
+# Set dashboard_password and/or dashboard_api_token to require authentication.
+# dashboard_host: "0.0.0.0"
+# dashboard_port: 8080
+# dashboard_username: "admin"
+# dashboard_password: ""
+# dashboard_api_token: ""

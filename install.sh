@@ -49,6 +49,14 @@ if [ ! -f "$CONFIG_DIR/config.yaml" ]; then
     echo ""
 fi
 
+# Protect MQTT credentials stored in config.yaml while keeping it readable for the dashboard user.
+if id -u pi >/dev/null 2>&1; then
+    chown root:pi "$CONFIG_DIR/config.yaml"
+    chmod 640 "$CONFIG_DIR/config.yaml"
+else
+    chmod 600 "$CONFIG_DIR/config.yaml"
+fi
+
 # ── 4. Systemd services ───────────────────────────────────────────────────────
 echo "[4/4] Installing and starting systemd services..."
 cp "$SCRIPT_DIR/$SERVICE_NAME.service"    /etc/systemd/system/

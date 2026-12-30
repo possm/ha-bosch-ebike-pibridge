@@ -10,14 +10,17 @@ no page reloads. Works in any modern browser, including phones.
 """
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import os
 import queue
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 import yaml
-from flask import Flask, Response, render_template_string, send_file, abort
+from flask import Flask, Response, render_template_string, send_file, abort, request
 import paho.mqtt.client as mqtt
 
 # Logo lives next to this script (and is copied there by install.sh).
@@ -417,6 +420,8 @@ HTML = """<!DOCTYPE html>
 
 app = Flask(__name__)
 
+_MUTATING_METHODS = {"POST", "PUT", "DELETE", "PATCH"}
+
 _state: dict[str, dict] = {}   # slug → {name, available, data}
 _lock = threading.Lock()
 _subscribers: list[queue.Queue] = []
@@ -425,6 +430,109 @@ _subscribers: list[queue.Queue] = []
 _mqtt_client = None
 _base_topic = "bosch_ebike"
 _pairing_active = False        # last-seen pairing-window state
+
+
+def configure_security(
+    flask_app: Flask,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    api_token: str | None = None,
+) -> None:
+    """Configure optional Basic / Bearer authentication on the Flask app."""
+    eff_password = (
+        os.environ.get("EBIKE_DASHBOARD_PASSWORD", "") if password is None else password
+    ).strip()
+    eff_username = (
+        os.environ.get("EBIKE_DASHBOARD_USERNAME", "") if username is None else username
+    ).strip() or "admin"
+    eff_token = (
+        os.environ.get("EBIKE_DASHBOARD_API_TOKEN", "") if api_token is None else api_token
+    ).strip()
+
+    flask_app.config["DASHBOARD_AUTH_USERNAME"] = eff_username
+    flask_app.config["DASHBOARD_AUTH_PASSWORD"] = eff_password
+    flask_app.config["DASHBOARD_AUTH_TOKEN"] = eff_token
+
+
+def _is_same_origin(origin: str, host: str) -> bool:
+    parsed = urlsplit(origin.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == (host or "").lower()
+
+
+def _is_authenticated() -> bool:
+    username = app.config.get("DASHBOARD_AUTH_USERNAME", "admin")
+    password = app.config.get("DASHBOARD_AUTH_PASSWORD", "")
+    api_token = app.config.get("DASHBOARD_AUTH_TOKEN", "")
+
+    if not password and not api_token:
+        return True
+
+    auth_header = request.headers.get("Authorization", "")
+
+    if api_token:
+        api_key = request.headers.get("X-API-Key", "")
+        if api_key and hmac.compare_digest(api_key, api_token):
+            return True
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+            if token and hmac.compare_digest(token, api_token):
+                return True
+
+    if password and auth_header.lower().startswith("basic "):
+        encoded = auth_header[6:].strip()
+        try:
+            decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+        except Exception:
+            return False
+        user, sep, pwd = decoded.partition(":")
+        if sep == ":" and hmac.compare_digest(user, username) and hmac.compare_digest(pwd, password):
+            return True
+
+    return False
+
+
+@app.before_request
+def _enforce_request_security():
+    if not _is_authenticated():
+        headers = {"Content-Type": "application/json"}
+        if app.config.get("DASHBOARD_AUTH_PASSWORD"):
+            headers["WWW-Authenticate"] = 'Basic realm="Bosch eBike Dashboard"'
+        return (
+            json.dumps({"status": "error", "message": "Authentication required"}),
+            401,
+            headers,
+        )
+
+    if request.method in _MUTATING_METHODS:
+        origin = request.headers.get("Origin")
+        if origin is not None and not _is_same_origin(origin, request.host):
+            return (
+                json.dumps({"status": "error", "message": "Cross-origin request blocked"}),
+                403,
+                {"Content-Type": "application/json"},
+            )
+        sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").lower()
+        if sec_fetch_site == "cross-site":
+            return (
+                json.dumps({"status": "error", "message": "Cross-site request blocked"}),
+                403,
+                {"Content-Type": "application/json"},
+            )
+    return None
+
+
+@app.after_request
+def _add_security_headers(response: Response) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
+configure_security(app)
 
 
 def _push(payload: str) -> None:
@@ -449,7 +557,14 @@ def _start_mqtt(config: dict, name_map: dict[str, str]) -> None:
     mqtt_cfg = config["mqtt"]
     base     = mqtt_cfg.get("base_topic", "bosch_ebike").rstrip("/")
 
-    client = mqtt.Client(client_id="bosch-ebike-dashboard", clean_session=False)
+    if hasattr(mqtt, "CallbackAPIVersion"):
+        client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION1,
+            client_id="bosch-ebike-dashboard",
+            clean_session=False,
+        )
+    else:
+        client = mqtt.Client(client_id="bosch-ebike-dashboard", clean_session=False)
     if mqtt_cfg.get("username"):
         client.username_pw_set(mqtt_cfg["username"], mqtt_cfg.get("password"))
 
@@ -595,11 +710,19 @@ def main() -> None:
         for b in config.get("bikes", [])
     }
 
+    configure_security(
+        app,
+        username=os.environ.get("EBIKE_DASHBOARD_USERNAME") or config.get("dashboard_username") or "",
+        password=os.environ.get("EBIKE_DASHBOARD_PASSWORD") or config.get("dashboard_password") or "",
+        api_token=os.environ.get("EBIKE_DASHBOARD_API_TOKEN") or config.get("dashboard_api_token") or "",
+    )
+
     _start_mqtt(config, name_map)
 
-    port = config.get("dashboard_port", 8080)
-    print(f"Dashboard running at http://e-bike-bridge.local:{port}")
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    host = os.environ.get("EBIKE_DASHBOARD_HOST") or config.get("dashboard_host", "0.0.0.0")
+    port = int(os.environ.get("EBIKE_DASHBOARD_PORT") or config.get("dashboard_port", 8080))
+    print(f"Dashboard running at http://e-bike-bridge.local:{port} (bound to {host}:{port})")
+    app.run(host=host, port=port, threaded=True)
 
 
 if __name__ == "__main__":
